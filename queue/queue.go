@@ -620,7 +620,7 @@ func (q *Queue) encode(job any) (encoded, Options, error) {
 		if unique, ok := job.(interface{ UniqueID() string }); ok {
 			id = unique.UniqueID()
 		}
-		e.Unique = &uniqueLock{ID: id, TTL: int64(ttl)}
+		e.Unique = &uniqueLock{ID: uniqueID(id), TTL: int64(ttl)}
 	}
 	if options.DebounceFor > 0 {
 		e.DebounceID = d.name

@@ -121,6 +121,25 @@ func (j uniqueWaitingJob) Handle(ctx context.Context) error {
 	return nil
 }
 
+type uniqueFileJob struct {
+	Key  string
+	Path string
+}
+
+func (uniqueFileJob) JobOptions() queue.Options {
+	return queue.Options{Unique: true}
+}
+
+func (j uniqueFileJob) UniqueID() string {
+	return j.Path
+}
+
+func (j uniqueFileJob) Handle(ctx context.Context) error {
+	note(j.Key, j.Path)
+
+	return nil
+}
+
 type blockingPushDriver struct {
 	started chan struct{}
 }
@@ -145,6 +164,7 @@ var uniqueTestJobs = []any{
 	uniqueGarbageJob{},
 	uniqueIndexJob{},
 	uniqueWaitingJob{},
+	uniqueFileJob{},
 	noteJob{},
 }
 
@@ -340,6 +360,98 @@ func TestUniqueJobFinishingAfterExpiryDoesNotUnlockNewerDispatch(t *testing.T) {
 	if got := pendingCount(t, ctx, conn); got != 1 {
 		t.Fatalf("pending jobs after stale job finished = %d, want 1", got)
 	}
+}
+
+func TestUniqueIDsOfAnyLengthOrCaseLockSeparately(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		useQueueTables(t, cfg, conn)
+		cfg.Cache.Store = "database"
+		client := laraveltest.New(t, uniqueQueueOptions(cfg)).Freeze()
+		ctx, key := client.Context(), noteKey(t)
+
+		// Two URLs longer than the lock table's 255-character key that differ
+		// only at the end, and paths that differ only by case or accents.
+		url := "https://shop.example.com/catalog/" + strings.Repeat("category/", 30) + "?page="
+		paths := []string{url + "1", url + "2", "files/Report-A", "files/report-a", "users/José", "users/Jose"}
+		for range 2 {
+			for _, path := range paths {
+				if _, err := queue.Dispatch(ctx, uniqueFileJob{Key: key, Path: path}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if got := pendingCount(t, ctx, conn); got != len(paths) {
+			t.Fatalf("pending jobs = %d, want %d", got, len(paths))
+		}
+
+		// Each job releases its own lock when it finishes, so every path can be dispatched again.
+		client.Command("queue:work --stop-when-empty").AssertSuccessful()
+		if got := noted(key); !slices.Equal(got, paths) {
+			t.Fatalf("noted = %q, want %q", got, paths)
+		}
+		client.AssertDatabaseCount("apptest_cache_locks", 0)
+		for _, path := range paths {
+			if _, err := queue.Dispatch(ctx, uniqueFileJob{Key: key, Path: path}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := pendingCount(t, ctx, conn); got != len(paths) {
+			t.Fatalf("pending jobs after unlock = %d, want %d", got, len(paths))
+		}
+	})
+}
+
+// Workers of earlier releases name a unique job's lock from its payload, so a
+// job's lock is released whichever release queued the job and whichever runs
+// it.
+func TestUniqueJobLocksKeepTheirNamesAcrossReleases(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, cfg *config.Config, conn *db.DB) {
+		useQueueTables(t, cfg, conn)
+		cfg.Cache.Store = "database"
+		client := laraveltest.New(t, uniqueQueueOptions(cfg)).Freeze()
+		ctx, key := client.Context(), noteKey(t)
+
+		path := "files/Report-A"
+		if _, err := queue.Dispatch(ctx, uniqueFileJob{Key: key, Path: path}); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := db.Table("apptest_jobs").On(conn).Value[string](ctx, "payload")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p struct {
+			Job    string `json:"job"`
+			Unique struct {
+				ID string `json:"id"`
+			} `json:"unique"`
+		}
+		if err := json.Unmarshal([]byte(payload), &p); err != nil {
+			t.Fatal(err)
+		}
+		name, err := db.Table("apptest_cache_locks").On(conn).Value[string](ctx, "key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := cfg.Cache.Prefix + fmt.Sprintf("laravel:unique:%d:%s:%s", len(p.Job), p.Job, p.Unique.ID); len(p.Unique.ID) != 64 || name != want {
+			t.Fatalf("lock name = %q, want the name an earlier worker gives it with a 64-digit ID, %q", name, want)
+		}
+
+		// A payload queued by an earlier release holds the UniqueID itself, and its lock is named after it.
+		digest, _ := json.Marshal(p.Unique.ID)
+		id, _ := json.Marshal(path)
+		if _, err := db.Table("apptest_jobs").On(conn).Update(ctx, db.Values{"payload": strings.Replace(payload, string(digest), string(id), 1)}); err != nil {
+			t.Fatal(err)
+		}
+		earlier := cfg.Cache.Prefix + fmt.Sprintf("laravel:unique:%d:%s:%s", len(p.Job), p.Job, path)
+		if _, err := db.Table("apptest_cache_locks").On(conn).Update(ctx, db.Values{"key": earlier}); err != nil {
+			t.Fatal(err)
+		}
+		client.Command("queue:work --stop-when-empty").AssertSuccessful()
+		if got := noted(key); !slices.Equal(got, []string{path}) {
+			t.Fatalf("noted = %q, want [%s]", got, path)
+		}
+		client.AssertDatabaseCount("apptest_cache_locks", 0)
+	})
 }
 
 func TestUniqueJobsReleaseLockBeforeNextChainLinkRuns(t *testing.T) {

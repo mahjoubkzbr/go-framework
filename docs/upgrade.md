@@ -6,6 +6,15 @@ When upgrading across multiple versions, apply each version section between your
 
 ---
 
+<a name="unreleased"></a>
+## Unreleased
+
+### Unique job locks use a digest of `UniqueID`
+
+Laravel now names a [unique job's](queues.md#unique-id-and-lock-duration) lock with a digest of its `UniqueID`, so IDs that are long or differ only by case no longer share a lock. You don't need to change your jobs.
+
+A job queued before the upgrade keeps its old lock name. While it waits or runs, or while servers on both versions dispatch jobs during a deploy, one duplicate with the same `UniqueID` may be queued. If a duplicate would cause harm, let your unique jobs finish before you dispatch them from the new version.
+
 <a name="v0-4-0"></a>
 ## v0.4.0
 

@@ -2,6 +2,8 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -17,15 +19,34 @@ const unboundedUniqueTTL = 100 * 365 * 24 * time.Hour
 // uniqueLock holds a unique job's lock identity, lifetime in nanoseconds, and
 // active owner token inside a queued payload.
 type uniqueLock struct {
+	// ID is the job's UniqueID as uniqueID digests it.
 	ID    string `json:"id,omitempty"`
 	TTL   int64  `json:"ttl"`
 	Owner string `json:"owner,omitempty"`
+}
+
+// uniqueID returns the ID that names a unique job's lock: the hex SHA-256
+// digest of the job's UniqueID, or empty when it has none. A UniqueID can be
+// any text, such as a URL, but the database store's lock table holds names
+// of up to 255 characters and, on MySQL, compares them without regard to case
+// or accents, so the lock is named with 64 lowercase hex digits instead.
+func uniqueID(id string) string {
+	if id == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(id))
+
+	return hex.EncodeToString(sum[:])
 }
 
 func (u uniqueLock) ttl() time.Duration {
 	return time.Duration(u.TTL)
 }
 
+// key names the lock after the job and the payload's ID. Workers of earlier
+// releases name it the same way, so a job queued by one release unlocks when
+// a worker of the other finishes it, and a payload queued before IDs were
+// digested still names the lock it holds.
 func (u uniqueLock) key(job string) string {
 	return fmt.Sprintf("laravel:unique:%d:%s:%s", len(job), job, u.ID)
 }
